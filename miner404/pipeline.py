@@ -115,6 +115,35 @@ P12_ROOM = 5000  # credits the exact-cost admission keeps below the limit (inste
 P12_CHARS_PER_TOKEN = 2.5  # p12_estimate's input: int(chars / 2.5) + 1,500 per image; p12_cost: the larger of it and worst()'s
 P12_TOKENS_PER_IMAGE = 1500  # below the full limit; meant to stay above the real input of these requests
 
+# Late merge: after the chain's last round and the final select, before the ship stage (Pipeline.late_merge), with A = the
+# module that would ship (the last kept module) and B = A.parent (the kept module before it):
+#   1. critique  ONE gpt-6.2-sol high call (LATE_CRIT_ID, cap LATE_CRIT_MAX_OUTPUT): CRITIQUE_SYSTEM + prompts.LATE_CRITIQUE_USER,
+#                the photo (+ its close-up) and the FRONT VIEWS sheet (the 4 judge close-ups) of A and of B, schema
+#                critique_schema; it names the BASE (A or B) and the strengths / weaknesses of each; when it names B, the late
+#                merge ends here and A ships (no merge call);
+#   2. merge     ONE gpt-6.2-sol call at the draft merge's effort (StagePlan.merge_call: high) (LATE_MERGE_ID): the patch rounds'
+#                system text, prompts.LATE_MERGE_USER + BASE and OTHER blocks (notes + module), the photo (+ close-up) and both
+#                FRONT VIEWS sheets; its reply edits the BASE (SEARCH/REPLACE, or a complete module) -> M, mechanical fixes, rendered;
+#   3. ship rule M ships iff it renders, is not flagged by the stretch checks, is under both speed limits (_light), differs
+#                from A, the gate (LATE_ASK_IDS: the step gate's two asks, A vs M, at P12_ASK_MAX_OUTPUT, kept unless judged
+#                worse by more than JUDGE_DRAW, as judge_pick) does not call it worse than A, and the ship stage turns M as it
+#                turns A (ship_turn: the pitch ship_pitch gives each one's shipped form, read from the renders fitted_last makes
+#                for it, A's first; at most 16 renders, so the count stays under the render cap); else A ships (nothing changes).
+# Runs only below the full limit, with one survivor, B kept before A, A unflagged and _light (A's ship stage makes no call),
+# render room (renderer not over CHAIN_ROOM + LATE_RENDERS), and when the critique, the merge (cap the largest <=
+# LATE_MERGE_MAX_OUTPUT, >= LATE_MERGE_MIN_OUTPUT) and both asks fit at their full-cap worst case priced as the round-12 patch
+# is priced (p12_cost) within CREDIT_LIMIT - P12_ROOM and the call limit (the merge priced with its notes at their longest).
+# Any non-transport error inside it ships A.
+LATE_CRIT_ID = 9500
+LATE_MERGE_ID = 9510
+LATE_ASK_IDS = (9520, 9521)
+LATE_CRIT_MAX_OUTPUT = 4000  # a critique reply stays far below this cap
+LATE_MERGE_MAX_OUTPUT = 12000
+LATE_MERGE_MIN_OUTPUT = 4000
+LATE_NOTE_ITEMS = 4  # strengths / weaknesses kept per version
+LATE_NOTE_CHARS = 300  # characters kept per note
+LATE_RENDERS = 2  # M's front and grid renders
+
 FRONT_JUDGE = RenderOptions(thetas=(30, 330, 0, 0), phis=(0, 0, 15, -30), img_size=1024, gap=0, bg_color="ffffff",
                             lighting="neutral")
 GRID_VIEW = RenderOptions(lighting="neutral")
@@ -758,7 +787,8 @@ def normalize(source: str, wrapper: str = WRAPPER) -> str:
 # (THREE.Box3 of the whole object) is less than LOW_TILT_HEIGHT as high as its larger width and depth, and not long and
 # thin (its smaller width and depth at least LOW_TILT_THIN of the larger), is tilted LOW_TILT degrees toward the cameras.
 # Decided by one probe render (draft_low_tilt); the rule itself runs in the shipped module's wrapper (low_tilt_block).
-LOW_TILT = 22
+# LOW_TILT = 0 turns the tilt off: no probe render, and the module ships as the photo pass leaves it.
+LOW_TILT = 0
 LOW_TILT_HEIGHT = Fraction(1, 2)
 LOW_TILT_THIN = Fraction(1, 4)
 
@@ -1450,6 +1480,7 @@ class Pipeline:
             survivors = self.run_steps(pool, survivors, routed, steps, 0, len(steps))
             survivors = self.run_tail(pool, survivors)  # the plan's tail rounds, before the final select
             winner = self.select(pool, survivors, set(), 1, FINAL_SELECT_ID)[0]
+            winner = self.late_merge(pool, winner, len(survivors))  # the late merge's M, or the winner as it is
             winner = self.unstretched(pool, winner)  # no non-uniform scale on the whole object in what is shipped
             shipped = self.unflagged(winner, [*survivors, *kept, *drafts])  # reject-only: never ship a flagged module
             if shipped is None:
@@ -1662,7 +1693,7 @@ class Pipeline:
         baked, centred and scaled uniformly into the unit box. A rejected probe keeps `source`; transport failures propagate
         as from every other render. No model call."""
         head = source.rfind(tilt.GENERATE)
-        if head < 0 or "root.rotation" in source[head:] or selfpitch.keeps_own_pitch(source):
+        if not LOW_TILT or head < 0 or "root.rotation" in source[head:] or selfpitch.keeps_own_pitch(source):
             return source
         tilted = before_bake(source, low_tilt_block())
         if tilted is None or draft_low_tilt(self.renderer.render, source) != LOW_TILT:
@@ -1719,6 +1750,149 @@ class Pipeline:
                         return shipped
                 node = node.parent
         return winner.source
+
+    # ---- late merge ------------------------------------------------------------------------------------------------------------
+    def late_sheet(self, label: str, role: str, candidate: Candidate) -> list[dict[str, Any]]:
+        return [{"type": "input_text", "text": f"{role} {label} FRONT VIEWS:"},
+                {"type": "input_image", "image_url": data_url(candidate.front), "detail": "high"}]
+
+    def late_crit_call(self, a: Candidate, b: Candidate) -> Call:
+        content = [{"type": "input_text", "text": "TARGET:"}, self.target, *self.closeup, *self.late_sheet("A", "VERSION", a),
+                   *self.late_sheet("B", "VERSION", b), {"type": "input_text", "text": prompts.LATE_CRITIQUE_USER}]
+        call = Call(LATE_CRIT_ID, SOL, prompts.CRITIQUE_SYSTEM, content, "high", LATE_CRIT_MAX_OUTPUT,
+                    text=prompts.critique_schema(["A", "B"]))
+        call.reserve_output, call.p12 = call.max_output_tokens, True  # held at its full output cap, at p12_cost
+        return call
+
+    @staticmethod
+    def late_notes(items: object) -> str:
+        notes = [str(x).replace("\n", " ")[:LATE_NOTE_CHARS] for x in (items if isinstance(items, list) else [])][:LATE_NOTE_ITEMS]
+        return "; ".join(notes)
+
+    def late_merge_call(self, by: dict[str, Candidate], base: str, notes: dict[str, dict], cap: int, pad: bool = False) -> Call:
+        """The merge request; `pad` (admission only): every note at its longest (LATE_NOTE_ITEMS x LATE_NOTE_CHARS characters),
+        so the request priced before the critique is never shorter than the one sent."""
+        other = "B" if base == "A" else "A"
+        longest = "; ".join(["x" * LATE_NOTE_CHARS] * LATE_NOTE_ITEMS)
+        blocks = []
+        for label, role in ((base, "BASE"), (other, "OTHER")):
+            note = notes.get(label, {})
+            blocks.append(prompts.LATE_BLOCK.format(role=role, label=label, source=by[label].raw,
+                                                    strengths=longest if pad else self.late_notes(note.get("strengths")),
+                                                    weaknesses=longest if pad else self.late_notes(note.get("weaknesses"))))
+        content = [{"type": "input_text", "text": prompts.LATE_MERGE_USER + "\n\n" + "\n\n".join(blocks)}, self.target, *self.closeup,
+                   {"type": "input_text", "text": f"BASE MODULE (version {base}) FRONT VIEWS:"},
+                   {"type": "input_image", "image_url": data_url(by[base].front), "detail": "high"},
+                   {"type": "input_text", "text": f"OTHER MODULE (version {other}) FRONT VIEWS:"},
+                   {"type": "input_image", "image_url": data_url(by[other].front), "detail": "high"}]
+        model, effort = self.plan.merge_call
+        call = Call(LATE_MERGE_ID, model, prompts.patch_instructions(self.instructions), content, effort, cap)
+        call.reserve_output, call.p12 = cap, True
+        return call
+
+    def late_asks(self, a: Candidate, m: Candidate) -> list[Call]:
+        asks = ((a.shots[0], m.shots[0], GATE_ANGLES[0]), (m.shots[1], a.shots[1], GATE_ANGLES[1]))  # judge_pick's order
+        calls = [self.ask_call(rid, first, second, angle, P12_ASK_MAX_OUTPUT) for rid, (first, second, angle) in zip(LATE_ASK_IDS, asks)]
+        for call in calls:
+            call.reserve_output, call.p12 = call.max_output_tokens, True
+        return calls
+
+    def late_fit(self, a: Candidate, b: Candidate) -> int:
+        """The merge's output cap (0: the late merge does not fit) with the critique, the padded merge and both asks priced at
+        p12_cost (full output caps) within CREDIT_LIMIT - P12_ROOM and the call limit; the cap follows p12_cap's rule."""
+        by = {"A": a, "B": b}
+        crit = self.late_crit_call(a, b)
+        asks = self.late_asks(a, a)
+        merge = self.late_merge_call(by, "A", {}, LATE_MERGE_MAX_OUTPUT, pad=True)
+        fixed = self.p12_cost(crit) + sum(self.p12_cost(c) for c in asks)
+        full = self.p12_cost(merge)
+        with self.budget._lock:
+            used = self.budget.credits + self.budget._reserved_credits
+            calls = self.budget.calls + self.budget._reserved_calls
+        over = used + fixed + full - (CREDIT_LIMIT - P12_ROOM)
+        weights = PRICING["models"][merge.model]
+        cap = LATE_MERGE_MAX_OUTPUT if over <= 0 else LATE_MERGE_MAX_OUTPUT - math.ceil(
+            over / min(weights["output_credits_per_token"], weights["long_output_credits_per_token"]))
+        if calls + 4 > CALL_LIMIT or cap < LATE_MERGE_MIN_OUTPUT:
+            return 0
+        merge = self.late_merge_call(by, "A", {}, cap, pad=True)
+        if not self.p12_fits([self.p12_cost(crit), self.p12_cost(merge), *(self.p12_cost(c) for c in asks)]):
+            return 0
+        return cap
+
+    def late_merge(self, pool: ThreadPoolExecutor, winner: Candidate, survivors: int) -> Candidate:
+        try:
+            return self._late_merge(pool, winner, survivors)
+        except (APIConnectionError, CallFailed, WitnessError, ExchangePending, RenderUnavailable):
+            raise
+        except Exception:  # noqa: BLE001  the late merge never costs the chain its module: A ships
+            return winner
+
+    def _late_merge(self, pool: ThreadPoolExecutor, a: Candidate, survivors: int) -> Candidate:
+        b = a.parent
+        if (not LOW_BUDGET or survivors != 1 or b is None or not b.raw or not b.front
+                or not a.raw or not a.front or len(a.shots) < 2 or _flagged(a.raw) or not _light(a.raw)
+                or self.renderer.over(CHAIN_ROOM + LATE_RENDERS)):
+            return a
+        cap = self.late_fit(a, b)
+        if not cap:
+            return a
+        by = {"A": a, "B": b}
+        reply = self.run_stage(pool, [self.late_crit_call(a, b)])[0]
+        try:
+            critique = json.loads(reply.output_text) if reply is not None else None
+            notes = {entry["label"]: entry for entry in critique["candidates"] if entry.get("label") in by}
+            base = critique["base"] if critique.get("base") in by else "A"
+        except (ValueError, TypeError, KeyError, AttributeError):
+            return a
+        if base != "A":
+            return a  # the merge only ever edits the module that would ship
+        reply = self.run_stage(pool, [self.late_merge_call(by, base, notes, cap)])[0]
+        if reply is None:
+            return a
+        applied = patch.apply(by[base].raw, reply.output_text, extract_source)
+        raw = applied.code if applied.code is not None and _EXPORT.search(applied.code) else None
+        if raw is None:
+            return a
+        raw = fix_module(raw)
+        outcome = self.render_module("late", self.wrap(raw), raw)
+        if not isinstance(outcome, Candidate):
+            return a
+        m = outcome
+        m.parent = a
+        m.notes = reply.output_text.split("<<<<<<<")[0].split("```")[0].strip()[:2000]
+        if m.raw == a.raw or _flagged(m.raw) or not _light(m.raw):
+            return a
+        gaps = []
+        for parent_first, reply in zip((True, False), self.run_stage(pool, self.late_asks(a, m))):
+            try:
+                answer = json.loads(reply.output_text) if reply is not None else None
+                one, two = float(answer["penalty_1"]), float(answer["penalty_2"])
+            except (ValueError, TypeError, KeyError, AttributeError):
+                continue
+            gaps.append(one - two if parent_first else two - one)  # > 0: M judged better (judge_pick's sign)
+        kept = bool(gaps) and sum(gaps) / len(gaps) >= -JUDGE_DRAW
+        if not kept:
+            return a
+        turn = self.ship_turn(a.raw)
+        if turn is None or self.ship_turn(m.raw) != turn:
+            return a  # M ships only with the pitch the ship stage gives A
+        return m
+
+    def ship_turn(self, raw: str) -> str | None:
+        """The pitch the ship stage gives `raw`: fitted_last's steps for it (the fit wrapper, its FRONT_JUDGE render, ship_pitch),
+        read as the wrapper's generate() of the shipped form, which holds what ship_pitch puts before the bake (the module's
+        own code is not part of it); None when a render is rejected or hits the time limit. Renders only, the same requests
+        fitted_last makes for that module; no model call."""
+        exceeded = self.renderer.exceeded
+        source = self.wrap(raw, chain_wrapper(self.plan.fill, True))
+        try:
+            shipped = self.ship_pitch(source, self.renderer.render(source, FRONT_JUDGE))
+        except RenderRejected:
+            return None
+        if self.renderer.exceeded != exceeded:
+            return None
+        return shipped[shipped.rfind(tilt.GENERATE):]
 
     def drafts_kept(self, pool: ThreadPoolExecutor, drafts: list[Candidate], plan: StagePlan) -> list[Candidate]:
         ordered = self.select(pool, drafts, set(), len(drafts) - 1 if len(drafts) > plan.draft_keep else plan.draft_keep, SELECT_ID)
