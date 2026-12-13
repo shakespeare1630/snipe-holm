@@ -6,6 +6,7 @@ that limit: Call.reserve_output, Call.hard, Pipeline.cut). At the full limit eac
 """
 from __future__ import annotations
 
+import copy
 import difflib
 import hashlib
 import io
@@ -115,34 +116,26 @@ P12_ROOM = 5000  # credits the exact-cost admission keeps below the limit (inste
 P12_CHARS_PER_TOKEN = 2.5  # p12_estimate's input: int(chars / 2.5) + 1,500 per image; p12_cost: the larger of it and worst()'s
 P12_TOKENS_PER_IMAGE = 1500  # below the full limit; meant to stay above the real input of these requests
 
-# Late merge: after the chain's last round and the final select, before the ship stage (Pipeline.late_merge), with A = the
-# module that would ship (the last kept module) and B = A.parent (the kept module before it):
-#   1. critique  ONE gpt-6.2-sol high call (LATE_CRIT_ID, cap LATE_CRIT_MAX_OUTPUT): CRITIQUE_SYSTEM + prompts.LATE_CRITIQUE_USER,
-#                the photo (+ its close-up) and the FRONT VIEWS sheet (the 4 judge close-ups) of A and of B, schema
-#                critique_schema; it names the BASE (A or B) and the strengths / weaknesses of each; when it names B, the late
-#                merge ends here and A ships (no merge call);
-#   2. merge     ONE gpt-6.2-sol call at the draft merge's effort (StagePlan.merge_call: high) (LATE_MERGE_ID): the patch rounds'
-#                system text, prompts.LATE_MERGE_USER + BASE and OTHER blocks (notes + module), the photo (+ close-up) and both
-#                FRONT VIEWS sheets; its reply edits the BASE (SEARCH/REPLACE, or a complete module) -> M, mechanical fixes, rendered;
-#   3. ship rule M ships iff it renders, is not flagged by the stretch checks, is under both speed limits (_light), differs
-#                from A, the gate (LATE_ASK_IDS: the step gate's two asks, A vs M, at P12_ASK_MAX_OUTPUT, kept unless judged
-#                worse by more than JUDGE_DRAW, as judge_pick) does not call it worse than A, and the ship stage turns M as it
-#                turns A (ship_turn: the pitch ship_pitch gives each one's shipped form, read from the renders fitted_last makes
-#                for it, A's first; at most 16 renders, so the count stays under the render cap); else A ships (nothing changes).
-# Runs only below the full limit, with one survivor, B kept before A, A unflagged and _light (A's ship stage makes no call),
-# render room (renderer not over CHAIN_ROOM + LATE_RENDERS), and when the critique, the merge (cap the largest <=
-# LATE_MERGE_MAX_OUTPUT, >= LATE_MERGE_MIN_OUTPUT) and both asks fit at their full-cap worst case priced as the round-12 patch
-# is priced (p12_cost) within CREDIT_LIMIT - P12_ROOM and the call limit (the merge priced with its notes at their longest).
-# Any non-transport error inside it ships A.
-LATE_CRIT_ID = 9500
-LATE_MERGE_ID = 9510
-LATE_ASK_IDS = (9520, 9521)
-LATE_CRIT_MAX_OUTPUT = 4000  # a critique reply stays far below this cap
-LATE_MERGE_MAX_OUTPUT = 12000
-LATE_MERGE_MIN_OUTPUT = 4000
-LATE_NOTE_ITEMS = 4  # strengths / weaknesses kept per version
-LATE_NOTE_CHARS = 300  # characters kept per note
-LATE_RENDERS = 2  # M's front and grid renders
+# Two branches (Pipeline.branches), below the full limit with one survivor:
+#   rounds 1-5 (step indexes 0 to BRANCH_AT - 1) run as planned;
+#   then two branches A and B continue from round 5's kept module, ONE ROUND AT A TIME (each round A's turn, then B's;
+#     the two branches' calls are never in flight together), each the plan's
+#     rounds 6-8 (BRANCH_ROUNDS; their nudge; the usual gate: gate_views asks at GATE_LOW_MAX_OUTPUT, judge_pick's rule) as
+#     gpt-6.2-sol xhigh whole rewrites with the fallback gpt-6.2-sol high; output caps unchanged (EFFORT_MAX_OUTPUT, WALL_CAP).
+#     Branch B sends branch A's requests (same text, images, module) at request ids + BRANCH_SALT (A 20000, B 30000), so the
+#     two branches never share a reply;
+#   admission (branch_admit): every branch call (rewrite, repair, gate ask) is held at its full output cap (p12_cost) and
+#     reserved batch by batch (a rewrite with room checked for its gate asks; a gate's asks together) on the exact-cost line:
+#     credits spent + held + the batch <= CREDIT_LIMIT - P12_ROOM, calls within CALL_LIMIT. A batch that does not fit is not
+#     sent: a rewrite then tries its fallback, else the branch ends. The branches never run at the same time, so each decision
+#     depends only on the replies before it;
+#   end: the step gate's two asks A vs B (BRANCH_PICK_IDS; judge_pick's order, sign and JUDGE_DRAW rule with A in the current
+#     module's role, cap P12_ASK_MAX_OUTPUT, p12_cost on the exact-cost line): B when kept, else A (A when both are the same);
+#     the chosen module then takes the usual ship stage (branch_ship).
+BRANCH_AT = 5  # rounds 1-5 (step indexes 0-4) as planned, then the branches
+BRANCH_ROUNDS = (5, 6, 7)  # each branch: the plan's rounds 6-8 (step indexes)
+BRANCH_SALT = {"A": 20000, "B": 30000}  # request-id offsets of the branches
+BRANCH_PICK_IDS = (9530, 9531)
 
 FRONT_JUDGE = RenderOptions(thetas=(30, 330, 0, 0), phis=(0, 0, 15, -30), img_size=1024, gap=0, bg_color="ffffff",
                             lighting="neutral")
@@ -870,6 +863,8 @@ class Pipeline:
         self.salt = 0
         self.end_others: list[Candidate] = []  # set by run_stages before the end steps
         self.capped: set[int] = set()  # request ids whose reply stopped at its output cap (incomplete, reason max_output_tokens)
+        self.branch_side: str | None = None  # "A" / "B" on a branch's pipeline (branch_clone), None elsewhere
+        self.branch_held: list[float] = []  # the batch branch_admit reserved, consumed by p12_reserve in run_stage
 
     def wrap(self, raw: str, wrapper: str | None = None) -> str:
         return normalize(raw, self.wrapper if wrapper is None else wrapper)
@@ -1100,7 +1095,11 @@ class Pipeline:
                 (child.shots[1], parent.shots[1], GATE_ANGLES[1], False))[:views]
         calls = [self.ask_call(request_id + offset, first, second, angle, max_output)
                  for offset, (first, second, angle, _) in enumerate(asks)]
-        if p12:  # all asks or none, each held at its full output cap (p12_cost) and admitted on the exact-cost line
+        if self.branch_side is not None:  # a branch's gate: all asks or none, on the branch admission (branch_admit)
+            if not self.branch_admit(calls):
+                self.gate_notes = ""
+                return False
+        elif p12:  # all asks or none, each held at its full output cap (p12_cost) and admitted on the exact-cost line
             for call in calls:
                 call.reserve_output, call.p12 = call.max_output_tokens, True
             if not self.p12_fits([self.p12_cost(call) for call in calls]):
@@ -1109,7 +1108,7 @@ class Pipeline:
                 return False
         # below the full limit, all asks or none: they must fit at their full output cap, under SAFETY and under the
         # limit itself (at the full limit each ask is admitted on its own)
-        if LOW_BUDGET and not p12 and not (self.budget.allows([self.worst(call) for call in calls])
+        if LOW_BUDGET and not p12 and self.branch_side is None and not (self.budget.allows([self.worst(call) for call in calls])
                                            and self.budget.allows_hard([self.worst(call, call.max_output_tokens) for call in calls])):
             self.gate_notes = ""
             self.cut = True
@@ -1311,6 +1310,10 @@ class Pipeline:
                 repair.reserve_output = sized_output(repair.model, repair.effort, bool(vertex_count(item[2])),
                                                      len(item[1]) / MODULE_CHARS_PER_TOKEN, repair.max_output_tokens)
                 need = calls[item[0]].asks
+                if self.branch_side is not None:  # a branch: the repair on the branch admission, room checked for its gate asks
+                    if not sent and self.branch_admit([repair], need):
+                        sent.append((item, repair))
+                    continue
                 if self.fits(repair, tuple(held), need) and self.fits_hard(repair):
                     held += [self.worst(repair), *need]
                     sent.append((item, repair))
@@ -1477,10 +1480,12 @@ class Pipeline:
                 survivors[0] = self.merged_pick(pool, [merged, *drafts], merged, 20 * round_index)
             self.best_so_far = survivors[0].source
             steps = list(routed)
+            if LOW_BUDGET and len(survivors) == 1:  # rounds 1-5 as planned, then the two branches and the pick
+                survivors = self.run_steps(pool, survivors, routed, steps, 0, BRANCH_AT)
+                return self.branches(pool, survivors[0], [*kept, *drafts])
             survivors = self.run_steps(pool, survivors, routed, steps, 0, len(steps))
             survivors = self.run_tail(pool, survivors)  # the plan's tail rounds, before the final select
             winner = self.select(pool, survivors, set(), 1, FINAL_SELECT_ID)[0]
-            winner = self.late_merge(pool, winner, len(survivors))  # the late merge's M, or the winner as it is
             winner = self.unstretched(pool, winner)  # no non-uniform scale on the whole object in what is shipped
             shipped = self.unflagged(winner, [*survivors, *kept, *drafts])  # reject-only: never ship a flagged module
             if shipped is None:
@@ -1751,148 +1756,117 @@ class Pipeline:
                 node = node.parent
         return winner.source
 
-    # ---- late merge ------------------------------------------------------------------------------------------------------------
-    def late_sheet(self, label: str, role: str, candidate: Candidate) -> list[dict[str, Any]]:
-        return [{"type": "input_text", "text": f"{role} {label} FRONT VIEWS:"},
-                {"type": "input_image", "image_url": data_url(candidate.front), "detail": "high"}]
+    # ---- two branches from round 5, then the pick ------------------------------------------------------------------------
+    def branch_clone(self, side: str) -> Pipeline:
+        """A branch's pipeline: shares the Budget, renderer and model calls; its own request-id salt and round state."""
+        branch = copy.copy(self)
+        branch.branch_side, branch.salt = side, BRANCH_SALT[side]
+        branch.history, branch.changes, branch.patch_ratios = list(self.history), list(self.changes), list(self.patch_ratios)
+        branch.capped, branch.branch_held = set(), []
+        return branch
 
-    def late_crit_call(self, a: Candidate, b: Candidate) -> Call:
-        content = [{"type": "input_text", "text": "TARGET:"}, self.target, *self.closeup, *self.late_sheet("A", "VERSION", a),
-                   *self.late_sheet("B", "VERSION", b), {"type": "input_text", "text": prompts.LATE_CRITIQUE_USER}]
-        call = Call(LATE_CRIT_ID, SOL, prompts.CRITIQUE_SYSTEM, content, "high", LATE_CRIT_MAX_OUTPUT,
-                    text=prompts.critique_schema(["A", "B"]))
-        call.reserve_output, call.p12 = call.max_output_tokens, True  # held at its full output cap, at p12_cost
-        return call
-
-    @staticmethod
-    def late_notes(items: object) -> str:
-        notes = [str(x).replace("\n", " ")[:LATE_NOTE_CHARS] for x in (items if isinstance(items, list) else [])][:LATE_NOTE_ITEMS]
-        return "; ".join(notes)
-
-    def late_merge_call(self, by: dict[str, Candidate], base: str, notes: dict[str, dict], cap: int, pad: bool = False) -> Call:
-        """The merge request; `pad` (admission only): every note at its longest (LATE_NOTE_ITEMS x LATE_NOTE_CHARS characters),
-        so the request priced before the critique is never shorter than the one sent."""
-        other = "B" if base == "A" else "A"
-        longest = "; ".join(["x" * LATE_NOTE_CHARS] * LATE_NOTE_ITEMS)
-        blocks = []
-        for label, role in ((base, "BASE"), (other, "OTHER")):
-            note = notes.get(label, {})
-            blocks.append(prompts.LATE_BLOCK.format(role=role, label=label, source=by[label].raw,
-                                                    strengths=longest if pad else self.late_notes(note.get("strengths")),
-                                                    weaknesses=longest if pad else self.late_notes(note.get("weaknesses"))))
-        content = [{"type": "input_text", "text": prompts.LATE_MERGE_USER + "\n\n" + "\n\n".join(blocks)}, self.target, *self.closeup,
-                   {"type": "input_text", "text": f"BASE MODULE (version {base}) FRONT VIEWS:"},
-                   {"type": "input_image", "image_url": data_url(by[base].front), "detail": "high"},
-                   {"type": "input_text", "text": f"OTHER MODULE (version {other}) FRONT VIEWS:"},
-                   {"type": "input_image", "image_url": data_url(by[other].front), "detail": "high"}]
-        model, effort = self.plan.merge_call
-        call = Call(LATE_MERGE_ID, model, prompts.patch_instructions(self.instructions), content, effort, cap)
-        call.reserve_output, call.p12 = cap, True
-        return call
-
-    def late_asks(self, a: Candidate, m: Candidate) -> list[Call]:
-        asks = ((a.shots[0], m.shots[0], GATE_ANGLES[0]), (m.shots[1], a.shots[1], GATE_ANGLES[1]))  # judge_pick's order
-        calls = [self.ask_call(rid, first, second, angle, P12_ASK_MAX_OUTPUT) for rid, (first, second, angle) in zip(LATE_ASK_IDS, asks)]
+    def branch_admit(self, calls: list[Call], extra: Sequence[float] = ()) -> bool:
+        """Branch admission of one batch: each call held at its full output cap (p12_cost); the batch plus `extra` (credits
+        that must fit but are not held now: a rewrite's gate asks) within CREDIT_LIMIT - P12_ROOM next to everything spent
+        and held, and within the call limit; then the batch is reserved at once (branch_held, consumed by run_stage's
+        p12_reserve). Otherwise False (nothing is sent)."""
         for call in calls:
             call.reserve_output, call.p12 = call.max_output_tokens, True
-        return calls
-
-    def late_fit(self, a: Candidate, b: Candidate) -> int:
-        """The merge's output cap (0: the late merge does not fit) with the critique, the padded merge and both asks priced at
-        p12_cost (full output caps) within CREDIT_LIMIT - P12_ROOM and the call limit; the cap follows p12_cap's rule."""
-        by = {"A": a, "B": b}
-        crit = self.late_crit_call(a, b)
-        asks = self.late_asks(a, a)
-        merge = self.late_merge_call(by, "A", {}, LATE_MERGE_MAX_OUTPUT, pad=True)
-        fixed = self.p12_cost(crit) + sum(self.p12_cost(c) for c in asks)
-        full = self.p12_cost(merge)
+        costs = [self.p12_cost(call) for call in calls]
         with self.budget._lock:
-            used = self.budget.credits + self.budget._reserved_credits
-            calls = self.budget.calls + self.budget._reserved_calls
-        over = used + fixed + full - (CREDIT_LIMIT - P12_ROOM)
-        weights = PRICING["models"][merge.model]
-        cap = LATE_MERGE_MAX_OUTPUT if over <= 0 else LATE_MERGE_MAX_OUTPUT - math.ceil(
-            over / min(weights["output_credits_per_token"], weights["long_output_credits_per_token"]))
-        if calls + 4 > CALL_LIMIT or cap < LATE_MERGE_MIN_OUTPUT:
-            return 0
-        merge = self.late_merge_call(by, "A", {}, cap, pad=True)
-        if not self.p12_fits([self.p12_cost(crit), self.p12_cost(merge), *(self.p12_cost(c) for c in asks)]):
-            return 0
-        return cap
+            if (self.budget.calls + self.budget._reserved_calls + len(costs) + len(extra) > CALL_LIMIT
+                    or self.budget.credits + self.budget._reserved_credits + sum(costs) + sum(extra) > CREDIT_LIMIT - P12_ROOM):
+                return False
+            self.budget._reserved_calls += len(costs)
+            self.budget._reserved_credits += sum(costs)
+        self.branch_held = list(costs)
+        return True
 
-    def late_merge(self, pool: ThreadPoolExecutor, winner: Candidate, survivors: int) -> Candidate:
-        try:
-            return self._late_merge(pool, winner, survivors)
-        except (APIConnectionError, CallFailed, WitnessError, ExchangePending, RenderUnavailable):
-            raise
-        except Exception:  # noqa: BLE001  the late merge never costs the chain its module: A ships
-            return winner
+    def branch_round(self, pool: ThreadPoolExecutor, parent: Candidate, step: Step, index: int) -> tuple[Candidate, str]:
+        """One branch round (advance() for one survivor on the branch admission): the step's rewrite of `parent` (its
+        fallback when that is not admitted), the module rendered (repairs as in modules), gated by judge_pick."""
+        request_id = REWRITE_BASE * (index + 1)
+        extra = (self.gate_notes if "gate" in step.info else "") + step.nudge  # notes, then the step's own line
+        asks = tuple(self.p12_cost(self.ask_call(0, b"", b"", angle, GATE_LOW_MAX_OUTPUT)) for angle in GATE_ANGLES[:step.gate_views])
+        chosen = None
+        for model, effort in (step.rewrites[0], *((step.fallback,) if step.fallback else ())):
+            call = self.rewrite_call(request_id, model, effort, parent, "", extra, False)
+            if self.branch_admit([call], asks):
+                chosen = call
+                break
+        if chosen is None:
+            return parent, "not_admitted"
+        chosen.asks = asks
+        child = self.modules(pool, [chosen], [f"r{index}.{self.branch_side}"])[0]
+        if child is None:
+            return parent, "no_module"
+        child.parent = parent
+        kept = self.judge_pick(pool, parent, child, SELECT_ID + 10 * (index + 1), index, step.gate_views)
+        self.history.append((index, child.notes, kept))
+        self.changes.append((index, code_changes(parent.raw, child.raw), kept))
+        return (child if kept else parent), "kept" if kept else "rejected"
 
-    def _late_merge(self, pool: ThreadPoolExecutor, a: Candidate, survivors: int) -> Candidate:
-        b = a.parent
-        if (not LOW_BUDGET or survivors != 1 or b is None or not b.raw or not b.front
-                or not a.raw or not a.front or len(a.shots) < 2 or _flagged(a.raw) or not _light(a.raw)
-                or self.renderer.over(CHAIN_ROOM + LATE_RENDERS)):
+    def branch_pick(self, pool: ThreadPoolExecutor, a: Candidate, b: Candidate) -> Candidate:
+        """The step gate's two asks, A in the current module's role and B in the rewrite's (judge_pick's order, sign and
+        rule), cap P12_ASK_MAX_OUTPUT, held at p12_cost on the exact-cost line: B when kept, else A."""
+        if a.raw == b.raw or len(a.shots) < 2 or len(b.shots) < 2:
             return a
-        cap = self.late_fit(a, b)
-        if not cap:
-            return a
-        by = {"A": a, "B": b}
-        reply = self.run_stage(pool, [self.late_crit_call(a, b)])[0]
-        try:
-            critique = json.loads(reply.output_text) if reply is not None else None
-            notes = {entry["label"]: entry for entry in critique["candidates"] if entry.get("label") in by}
-            base = critique["base"] if critique.get("base") in by else "A"
-        except (ValueError, TypeError, KeyError, AttributeError):
-            return a
-        if base != "A":
-            return a  # the merge only ever edits the module that would ship
-        reply = self.run_stage(pool, [self.late_merge_call(by, base, notes, cap)])[0]
-        if reply is None:
-            return a
-        applied = patch.apply(by[base].raw, reply.output_text, extract_source)
-        raw = applied.code if applied.code is not None and _EXPORT.search(applied.code) else None
-        if raw is None:
-            return a
-        raw = fix_module(raw)
-        outcome = self.render_module("late", self.wrap(raw), raw)
-        if not isinstance(outcome, Candidate):
-            return a
-        m = outcome
-        m.parent = a
-        m.notes = reply.output_text.split("<<<<<<<")[0].split("```")[0].strip()[:2000]
-        if m.raw == a.raw or _flagged(m.raw) or not _light(m.raw):
+        asks = ((a.shots[0], b.shots[0], GATE_ANGLES[0], True), (b.shots[1], a.shots[1], GATE_ANGLES[1], False))
+        calls = [self.ask_call(rid, first, second, angle, P12_ASK_MAX_OUTPUT) for rid, (first, second, angle, _) in zip(BRANCH_PICK_IDS, asks)]
+        for call in calls:
+            call.reserve_output, call.p12 = call.max_output_tokens, True
+        if not self.p12_fits([self.p12_cost(call) for call in calls]):
             return a
         gaps = []
-        for parent_first, reply in zip((True, False), self.run_stage(pool, self.late_asks(a, m))):
+        for (_, _, _, a_first), reply in zip(asks, self.run_stage(pool, calls), strict=True):
             try:
                 answer = json.loads(reply.output_text) if reply is not None else None
                 one, two = float(answer["penalty_1"]), float(answer["penalty_2"])
             except (ValueError, TypeError, KeyError, AttributeError):
                 continue
-            gaps.append(one - two if parent_first else two - one)  # > 0: M judged better (judge_pick's sign)
+            gaps.append(one - two if a_first else two - one)  # > 0: B judged better (judge_pick's sign)
         kept = bool(gaps) and sum(gaps) / len(gaps) >= -JUDGE_DRAW
-        if not kept:
-            return a
-        turn = self.ship_turn(a.raw)
-        if turn is None or self.ship_turn(m.raw) != turn:
-            return a  # M ships only with the pitch the ship stage gives A
-        return m
+        return b if kept else a
 
-    def ship_turn(self, raw: str) -> str | None:
-        """The pitch the ship stage gives `raw`: fitted_last's steps for it (the fit wrapper, its FRONT_JUDGE render, ship_pitch),
-        read as the wrapper's generate() of the shipped form, which holds what ship_pitch puts before the bake (the module's
-        own code is not part of it); None when a render is rejected or hits the time limit. Renders only, the same requests
-        fitted_last makes for that module; no model call."""
-        exceeded = self.renderer.exceeded
-        source = self.wrap(raw, chain_wrapper(self.plan.fill, True))
+    def branch_ship(self, pool: ThreadPoolExecutor, winner: Candidate, others: list[Candidate]) -> str:
+        """The usual ship stage for `winner` (run_stages after the final select)."""
+        winner = self.unstretched(pool, winner)
+        shipped = self.unflagged(winner, others)
+        if shipped is None:
+            return fallback_module(self.image)
+        winner = shipped
+        self.best_so_far = winner.source
+        self.end_others = list(others)
+        with self.renderer.reserving(OPTIONAL_ROOM):
+            winner = self.speed_guard(pool, winner, self.end_others)
+            self.best_so_far = winner.source
+            return self.fitted_last(winner, self.plan)
+
+    def branches(self, pool: ThreadPoolExecutor, start: Candidate, earlier: list[Candidate]) -> str:
+        self.best_so_far = start.source
+        clones = {side: self.branch_clone(side) for side in ("A", "B")}
+        nodes = {side: start for side in clones}
+        active = set(clones)
+        for index in BRANCH_ROUNDS:  # round by round, A's round then B's: no branch call is in flight while the other decides
+            for side in ("A", "B"):
+                if side not in active:
+                    continue
+                branch = clones[side]
+                if branch.renderer.over(CHAIN_ROOM):
+                    active.discard(side)
+                    continue
+                step = replace(self.plan.steps[index], rewrites=((SOL, "xhigh"),), fallback=(SOL, "high"), focus=(), patch=False)
+                nodes[side], outcome = branch.branch_round(pool, nodes[side], step, index)
+                if outcome == "not_admitted":
+                    active.discard(side)  # its later rounds cannot fit either
+        a, b = nodes["A"], nodes["B"]
         try:
-            shipped = self.ship_pitch(source, self.renderer.render(source, FRONT_JUDGE))
-        except RenderRejected:
-            return None
-        if self.renderer.exceeded != exceeded:
-            return None
-        return shipped[shipped.rfind(tilt.GENERATE):]
+            picked = self.branch_pick(pool, a, b)
+        except (APIConnectionError, CallFailed, WitnessError, ExchangePending, RenderUnavailable):
+            raise
+        except Exception:  # noqa: BLE001  the pick never costs the chain its module: A
+            picked = a
+        return self.branch_ship(pool, picked, [a, b, start, *earlier])
 
     def drafts_kept(self, pool: ThreadPoolExecutor, drafts: list[Candidate], plan: StagePlan) -> list[Candidate]:
         ordered = self.select(pool, drafts, set(), len(drafts) - 1 if len(drafts) > plan.draft_keep else plan.draft_keep, SELECT_ID)
@@ -2038,6 +2012,11 @@ class Pipeline:
 
     def p12_reserve(self, estimate: float) -> bool:
         """Budget.reserve on the exact-cost line (p12_fits) instead of SAFETY or HARD_ROOM."""
+        if self.branch_held:  # a branch: branch_admit already reserved exactly this batch, in order
+            held = self.branch_held.pop(0)
+            if abs(held - estimate) > 1e-6:
+                raise AssertionError(f"branch reserved {held} != {estimate}")
+            return True
         with self.budget._lock:
             if (self.budget.calls + self.budget._reserved_calls + 1 > CALL_LIMIT
                     or self.budget.credits + self.budget._reserved_credits + estimate > CREDIT_LIMIT - P12_ROOM):
